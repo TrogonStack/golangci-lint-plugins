@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/TrogonStack/golangci-lint-plugins/compare/v0.3.1...v0.4.0) (2026-12-09)
+
+
+### Features
+
+* **semconvkey:** Check span names behind the span-names setting ([#17](https://github.com/TrogonStack/golangci-lint-plugins/issues/17)) ([fb369cc](https://github.com/TrogonStack/golangci-lint-plugins/commit/fb369cc08b495256cebdf0126008f65b106f1156))
+
 ## [0.3.1](https://github.com/TrogonStack/golangci-lint-plugins/compare/v0.3.0...v0.3.1) (2026-11-01)
 
 
