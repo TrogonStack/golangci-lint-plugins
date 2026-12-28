@@ -9,9 +9,10 @@
 //     same parameters and results, such as slog.Info next to
 //     slog.InfoContext, (*sql.DB).Query next to QueryContext, or
 //     http.NewRequest next to NewRequestWithContext;
-//   - any use of context.Background or context.TODO outside the roots of a
-//     program: func main in package main, a func init, TestMain, and an
-//     Example function, not counting a function literal inside one.
+//   - context.TODO, even in startup code, and a literal nil passed to a
+//     context.Context parameter;
+//   - context.Background outside the first direct call in each main, init,
+//     TestMain or example function. Loops and callbacks must reuse a context.
 //
 // The reason is that a context carries what a call is part of: its
 // deadline, its cancellation, and the trace and request values an
@@ -22,20 +23,15 @@
 // of loggers, so any library following the FContext convention is covered
 // without configuration.
 //
-// A fresh root is only ever the right answer where no context exists yet,
-// which is what the roots of a program are. Everywhere else there is one to
-// pass: a test has t.Context(), and work that has to outlive its caller's
-// cancellation, such as a flush during shutdown, keeps its values with
-// context.WithoutCancel(ctx). A callback a library invokes with no context
-// at all is the one place neither exists, and is what a //nolint with a
-// reason is for. Generated files are skipped, since they are never
-// hand-edited to begin with.
+// Generated files are skipped.
 package ctxflow
 
 import (
 	"go/ast"
 	"go/types"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/types/typeutil"
@@ -43,7 +39,7 @@ import (
 
 // Doc is the analyzer's one-line description, shown by go vet -help and
 // golangci-lint's linter listing.
-const Doc = "checks that a context.Context is passed down instead of dropped by a call that has a Context variant or replaced by context.Background or context.TODO"
+const Doc = "checks for dropped contexts, nil contexts and unnecessary context roots"
 
 // Analyzer is ctxflow itself, for any analysis driver: golangci-lint
 // through the plugin package, or a singlechecker binary.
@@ -59,13 +55,6 @@ const contextPackage = "context"
 // in the standard library and the libraries that follow it: InfoContext,
 // QueryContext and CommandContext, or NewRequestWithContext.
 var contextSuffixes = []string{"Context", "WithContext"}
-
-// freshRoots are the context package functions that start a context from
-// nothing rather than derive one from the caller's.
-var freshRoots = map[string]bool{
-	"Background": true,
-	"TODO":       true,
-}
 
 const (
 	siblingMessage   = "%s drops the context; call %s with the caller's ctx instead"
@@ -85,35 +74,58 @@ func run(pass *analysis.Pass) (any, error) {
 	return nil, nil
 }
 
-// inspect checks node, exempting it from the fresh-root rule when root is
-// set. A function literal inside a root is checked as if it were not one,
-// since it can capture the context its root has already built.
 func inspect(pass *analysis.Pass, node ast.Node, root bool) {
+	var startup *ast.Ident
 	ast.Inspect(node, func(n ast.Node) bool {
 		switch n := n.(type) {
-		case *ast.FuncLit:
+		case *ast.FuncLit, *ast.ForStmt, *ast.RangeStmt:
 			if root {
 				inspect(pass, n, false)
 				return false
 			}
 		case *ast.CallExpr:
+			if root && startup == nil {
+				startup = backgroundCall(pass, n)
+			}
+			checkNilContext(pass, n)
 			checkSibling(pass, n)
 		case *ast.Ident:
-			if !root {
-				checkFreshRoot(pass, n)
+			if n != startup {
+				checkFreshRoot(pass, n, root)
 			}
 		}
 		return true
 	})
 }
 
-// isRoot reports whether decl is where a program starts with no context to
-// inherit: func main in package main, a func init in any package, or a
-// test binary's TestMain or Example function, which unlike a test or a
-// benchmark are given no *testing.T or *testing.B to ask for one.
+// Only a direct call can create the startup context. Saving the function
+// would let later code create more roots without a visible call here.
+func backgroundCall(pass *analysis.Pass, call *ast.CallExpr) *ast.Ident {
+	fun := ast.Unparen(call.Fun)
+	if selector, ok := fun.(*ast.SelectorExpr); ok {
+		fun = selector.Sel
+	}
+	ident, ok := fun.(*ast.Ident)
+	if ok && ident.Name == "Background" && isContextFunction(pass, ident) {
+		return ident
+	}
+	return nil
+}
+
 func isRoot(pass *analysis.Pass, decl ast.Decl, testFile bool) bool {
 	fn, ok := decl.(*ast.FuncDecl)
-	if !ok || fn.Recv != nil {
+	if !ok || fn.Recv != nil || fn.Type.Results.NumFields() != 0 || fn.Type.TypeParams != nil {
+		return false
+	}
+	if testFile && fn.Name.Name == "TestMain" {
+		signature := pass.TypesInfo.Defs[fn.Name].Type().(*types.Signature)
+		if signature.Params().Len() != 1 {
+			return false
+		}
+		pointer, ok := types.Unalias(signature.Params().At(0).Type()).(*types.Pointer)
+		return ok && isNamed(pointer.Elem(), "testing", "M")
+	}
+	if fn.Type.Params.NumFields() != 0 {
 		return false
 	}
 	switch fn.Name.Name {
@@ -121,22 +133,84 @@ func isRoot(pass *analysis.Pass, decl ast.Decl, testFile bool) bool {
 		return true
 	case "main":
 		return pass.Pkg.Name() == "main"
-	case "TestMain":
-		return testFile
 	}
-	return testFile && strings.HasPrefix(fn.Name.Name, "Example")
+	// Match go/doc's example naming rule, including non-ASCII suffixes.
+	suffix, example := strings.CutPrefix(fn.Name.Name, "Example")
+	first, _ := utf8.DecodeRuneInString(suffix)
+	return testFile && example && !unicode.IsLower(first)
 }
 
-// checkFreshRoot reports ident when it names context.Background or
-// context.TODO. It checks the name rather than the call so that a function
-// value, such as newCtx := context.Background, cannot carry one past the
-// rule.
-func checkFreshRoot(pass *analysis.Pass, ident *ast.Ident) {
+func isContextFunction(pass *analysis.Pass, ident *ast.Ident) bool {
 	fn, ok := pass.TypesInfo.Uses[ident].(*types.Func)
-	if !ok || fn.Pkg() == nil || fn.Pkg().Path() != contextPackage || !freshRoots[fn.Name()] {
+	return ok && fn.Pkg() != nil && fn.Pkg().Path() == contextPackage && fn.Signature().Recv() == nil
+}
+
+func checkFreshRoot(pass *analysis.Pass, ident *ast.Ident, root bool) {
+	if (ident.Name != "Background" && ident.Name != "TODO") || !isContextFunction(pass, ident) {
 		return
 	}
-	pass.Reportf(ident.Pos(), freshRootMessage, fn.Name())
+	if root {
+		pass.Reportf(ident.Pos(), "context.%s at startup: call context.Background() once and pass the result down", ident.Name)
+		return
+	}
+	pass.Reportf(ident.Pos(), freshRootMessage, ident.Name)
+}
+
+func checkNilContext(pass *analysis.Pass, call *ast.CallExpr) {
+	for i, arg := range call.Args {
+		ident, ok := ast.Unparen(arg).(*ast.Ident)
+		if !ok || ident.Name != "nil" || pass.TypesInfo.Uses[ident] != types.Universe.Lookup("nil") {
+			continue
+		}
+		if contextArgument(pass.TypesInfo.Types[call.Fun], call, i) {
+			pass.Reportf(ident.Pos(), "nil context; pass the caller's context or use t.Context() in a test")
+		}
+	}
+}
+
+func contextArgument(fun types.TypeAndValue, call *ast.CallExpr, index int) bool {
+	// Builtins get synthetic signatures. A nil map key in delete is data.
+	if fun.Type == nil || fun.IsBuiltin() {
+		return false
+	}
+	// A conversion to a function type can look like a call with a nil argument.
+	if fun.IsType() {
+		return isContext(fun.Type)
+	}
+	// The call-site signature accounts for method expressions and instantiation.
+	signature := callSignature(fun.Type)
+	if signature == nil {
+		return false
+	}
+	params := signature.Params()
+	if signature.Variadic() && index >= params.Len()-1 && !call.Ellipsis.IsValid() {
+		return isContext(params.At(params.Len() - 1).Type().(*types.Slice).Elem())
+	}
+	return index < params.Len() && isContext(params.At(index).Type())
+}
+
+// A callable type parameter such as F ~func(context.Context) has an
+// interface as its underlying type. Follow only unambiguous constraints.
+func callSignature(t types.Type) *types.Signature {
+	switch underlying := t.Underlying().(type) {
+	case *types.Signature:
+		return underlying
+	case *types.Interface:
+		if underlying.NumEmbeddeds() == 1 {
+			return callSignature(underlying.EmbeddedType(0))
+		}
+	case *types.Union:
+		var common *types.Signature
+		for term := range underlying.Terms() {
+			signature, ok := term.Type().Underlying().(*types.Signature)
+			if !ok || (common != nil && !types.Identical(common, signature)) {
+				return nil
+			}
+			common = signature
+		}
+		return common
+	}
+	return nil
 }
 
 func checkSibling(pass *analysis.Pass, call *ast.CallExpr) {
@@ -297,12 +371,16 @@ func takesContext(sig *types.Signature) bool {
 }
 
 func isContext(t types.Type) bool {
+	return isNamed(t, contextPackage, "Context")
+}
+
+func isNamed(t types.Type, path, name string) bool {
 	named, ok := types.Unalias(t).(*types.Named)
 	if !ok {
 		return false
 	}
 	obj := named.Obj()
-	return obj.Pkg() != nil && obj.Pkg().Path() == contextPackage && obj.Name() == "Context"
+	return obj.Pkg() != nil && obj.Pkg().Path() == path && obj.Name() == name
 }
 
 // displayName spells fn the way the reader's own code would, package
