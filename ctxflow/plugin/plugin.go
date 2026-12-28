@@ -15,15 +15,20 @@ func init() {
 	register.Plugin("ctxflow", newPlugin)
 }
 
-type linter struct{}
-
-// The rules have nothing to configure, so the settings are ignored.
-func newPlugin(any) (register.LinterPlugin, error) {
-	return linter{}, nil
+type linter struct {
+	analyzer *analysis.Analyzer
 }
 
-func (linter) BuildAnalyzers() ([]*analysis.Analyzer, error) {
-	return []*analysis.Analyzer{ctxflow.Analyzer}, nil
+func newPlugin(conf any) (register.LinterPlugin, error) {
+	settings, err := register.DecodeSettings[ctxflow.Settings](conf)
+	if err != nil {
+		return nil, err
+	}
+	return linter{analyzer: ctxflow.New(settings)}, nil
+}
+
+func (l linter) BuildAnalyzers() ([]*analysis.Analyzer, error) {
+	return []*analysis.Analyzer{l.analyzer}, nil
 }
 
 // Types info, not syntax: the linter resolves a callee and its Context

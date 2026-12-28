@@ -17,5 +17,6 @@ func TestAnalyzer(t *testing.T) {
 		"mainroot",
 		"testfile",
 		"generated",
+		"sources",
 	)
 }

@@ -3,13 +3,13 @@
 //
 // It reports:
 //
-//   - a call to a function or method F when F takes no context.Context but
+//   - a direct or saved call to F when F takes no context.Context but
 //     the same package, or the same receiver, declares FContext or
 //     FWithContext taking a context.Context first and otherwise the exact
 //     same parameters and results, such as slog.Info next to
 //     slog.InfoContext, (*sql.DB).Query next to QueryContext, or
 //     http.NewRequest next to NewRequestWithContext;
-//   - context.TODO, even in startup code, and a literal nil passed to a
+//   - context.TODO, even in startup code, and nil passed to a
 //     context.Context parameter;
 //   - context.Background outside the first direct call in each main, init,
 //     TestMain or example function. Loops and callbacks must reuse a context.
@@ -23,12 +23,16 @@
 // of loggers, so any library following the FContext convention is covered
 // without configuration.
 //
+// The optional discarded-span rule detects logs that use the parent after
+// discarding the context returned by an OpenTelemetry tracer.
 // Generated files are skipped.
 package ctxflow
 
 import (
 	"go/ast"
+	"go/token"
 	"go/types"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -41,12 +45,13 @@ import (
 // golangci-lint's linter listing.
 const Doc = "checks for dropped contexts, nil contexts and unnecessary context roots"
 
-// Analyzer is ctxflow itself, for any analysis driver: golangci-lint
-// through the plugin package, or a singlechecker binary.
-var Analyzer = &analysis.Analyzer{
-	Name: "ctxflow",
-	Doc:  Doc,
-	Run:  run,
+// Analyzer uses the default checks.
+var Analyzer = New(Settings{})
+
+type checker struct {
+	*analysis.Pass
+	rules
+	locals
 }
 
 const contextPackage = "context"
@@ -61,37 +66,44 @@ const (
 	freshRootMessage = "context.%s starts a new context and loses the caller's deadline, cancellation and trace; pass ctx down, use t.Context() in a test, or context.WithoutCancel(ctx) for work that must outlive its caller"
 )
 
-func run(pass *analysis.Pass) (any, error) {
+func (r rules) run(pass *analysis.Pass) (any, error) {
 	for _, file := range pass.Files {
 		if ast.IsGenerated(file) {
 			continue
 		}
+		if r.discardedSpan {
+			checkSpans(pass, file)
+		}
+		c := checker{Pass: pass, rules: r}
+		if r.savedCalls || r.zeroContext || r.contextSources {
+			c.locals = inspectLocals(pass.TypesInfo, file)
+		}
 		testFile := strings.HasSuffix(pass.Fset.Position(file.Pos()).Filename, "_test.go")
 		for _, decl := range file.Decls {
-			inspect(pass, decl, isRoot(pass, decl, testFile))
+			c.inspect(decl, isRoot(pass, decl, testFile))
 		}
 	}
 	return nil, nil
 }
 
-func inspect(pass *analysis.Pass, node ast.Node, root bool) {
+func (c *checker) inspect(node ast.Node, root bool) {
 	var startup *ast.Ident
 	ast.Inspect(node, func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.FuncLit, *ast.ForStmt, *ast.RangeStmt:
 			if root {
-				inspect(pass, n, false)
+				c.inspect(n, false)
 				return false
 			}
 		case *ast.CallExpr:
-			if root && startup == nil {
-				startup = backgroundCall(pass, n)
+			if c.background && root && startup == nil {
+				startup = backgroundCall(c.Pass, n)
 			}
-			checkNilContext(pass, n)
-			checkSibling(pass, n)
+			c.checkNilContext(n)
+			c.checkSibling(n)
 		case *ast.Ident:
 			if n != startup {
-				checkFreshRoot(pass, n, root)
+				c.checkFreshRoot(n, root)
 			}
 		}
 		return true
@@ -145,27 +157,45 @@ func isContextFunction(pass *analysis.Pass, ident *ast.Ident) bool {
 	return ok && fn.Pkg() != nil && fn.Pkg().Path() == contextPackage && fn.Signature().Recv() == nil
 }
 
-func checkFreshRoot(pass *analysis.Pass, ident *ast.Ident, root bool) {
-	if (ident.Name != "Background" && ident.Name != "TODO") || !isContextFunction(pass, ident) {
+func (c *checker) checkFreshRoot(ident *ast.Ident, root bool) {
+	enabled := c.background && ident.Name == "Background" || c.todo && ident.Name == "TODO"
+	if !enabled || !isContextFunction(c.Pass, ident) {
 		return
 	}
 	if root {
-		pass.Reportf(ident.Pos(), "context.%s at startup: call context.Background() once and pass the result down", ident.Name)
+		c.Reportf(ident.Pos(), "context.%s at startup: call context.Background() once and pass the result down", ident.Name)
 		return
 	}
-	pass.Reportf(ident.Pos(), freshRootMessage, ident.Name)
+	c.Reportf(ident.Pos(), freshRootMessage+"%s", ident.Name, c.hint(ident.Pos()))
 }
 
-func checkNilContext(pass *analysis.Pass, call *ast.CallExpr) {
-	for i, arg := range call.Args {
-		ident, ok := ast.Unparen(arg).(*ast.Ident)
-		if !ok || ident.Name != "nil" || pass.TypesInfo.Uses[ident] != types.Universe.Lookup("nil") {
-			continue
-		}
-		if contextArgument(pass.TypesInfo.Types[call.Fun], call, i) {
-			pass.Reportf(ident.Pos(), "nil context; pass the caller's context or use t.Context() in a test")
+func (c *checker) hint(pos token.Pos) string {
+	if c.contextSources {
+		if source := c.contextSource(pos); source != "" {
+			return " (available: " + source + ")"
 		}
 	}
+	return ""
+}
+
+func (c *checker) checkNilContext(call *ast.CallExpr) {
+	for i, arg := range call.Args {
+		ident, ok := ast.Unparen(arg).(*ast.Ident)
+		if ok && c.nilArgument(ident) && contextArgument(c.TypesInfo.Types[call.Fun], call, i) {
+			c.Reportf(ident.Pos(), "nil context; pass the caller's context or use t.Context() in a test%s", c.hint(ident.Pos()))
+		}
+	}
+}
+
+func (c *checker) nilArgument(ident *ast.Ident) bool {
+	if c.TypesInfo.Types[ident].IsNil() {
+		return c.nilContext
+	}
+	if !c.zeroContext || !isContext(c.TypesInfo.TypeOf(ident)) {
+		return false
+	}
+	value := c.resolve(ident)
+	return value == nil || c.TypesInfo.Types[ast.Unparen(value)].IsNil()
 }
 
 func contextArgument(fun types.TypeAndValue, call *ast.CallExpr, index int) bool {
@@ -196,8 +226,15 @@ func callSignature(t types.Type) *types.Signature {
 	case *types.Signature:
 		return underlying
 	case *types.Interface:
-		if underlying.NumEmbeddeds() == 1 {
-			return callSignature(underlying.EmbeddedType(0))
+		if underlying.IsMethodSet() {
+			return nil
+		}
+		// In a well-typed call every type in the intersection is callable
+		// with the same signature. Method-only embeddings add no signature.
+		for embedded := range underlying.EmbeddedTypes() {
+			if signature := callSignature(embedded); signature != nil {
+				return signature
+			}
 		}
 	case *types.Union:
 		var common *types.Signature
@@ -213,16 +250,25 @@ func callSignature(t types.Type) *types.Signature {
 	return nil
 }
 
-func checkSibling(pass *analysis.Pass, call *ast.CallExpr) {
-	fn, ok := typeutil.Callee(pass.TypesInfo, call).(*types.Func)
-	if !ok || fn.Pkg() == nil {
+func (c *checker) checkSibling(call *ast.CallExpr) {
+	target := call
+	if c.savedCalls {
+		if value := c.resolve(call.Fun); value != nil && value != call.Fun {
+			target = &ast.CallExpr{Fun: value}
+		}
+	}
+	if target == call && !c.siblingCalls {
+		return
+	}
+	fn, ok := typeutil.Callee(c.TypesInfo, target).(*types.Func)
+	if !ok || fn.Pkg() == nil || (len(c.siblingPackages) > 0 && !slices.Contains(c.siblingPackages, fn.Pkg().Path())) {
 		return
 	}
 	sig := fn.Type().(*types.Signature)
 	if takesContext(sig) {
 		return
 	}
-	recv := receiverAt(pass, call)
+	recv := receiverAt(c.Pass, target)
 	if sig.Recv() != nil && recv.typ != nil {
 		// Resolved through the receiver as written, a method of a generic type
 		// comes back instantiated, the same as the sibling lookup returns it.
@@ -235,7 +281,7 @@ func checkSibling(pass *analysis.Pass, call *ast.CallExpr) {
 	if sibling == nil {
 		return
 	}
-	pass.Reportf(call.Lparen, siblingMessage, displayName(pass, fn), sibling.Name())
+	c.Reportf(call.Lparen, siblingMessage+"%s", displayName(c.Pass, fn), sibling.Name(), c.hint(call.Lparen))
 }
 
 // findSibling returns the FContext or FWithContext that fn's package or
