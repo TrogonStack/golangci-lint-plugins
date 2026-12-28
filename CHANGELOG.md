@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.4.0](https://github.com/TrogonStack/golangci-lint-plugins/compare/v0.3.1...v0.4.0) (2026-12-28)
+
+
+### Features
+
+* **ctxflow:** Detect indirect context loss and discarded spans ([#25](https://github.com/TrogonStack/golangci-lint-plugins/issues/25)) ([e53da28](https://github.com/TrogonStack/golangci-lint-plugins/commit/e53da283abccf1846bb87a20d22d8747d6266620))
+* **ctxflow:** Reject placeholder contexts and repeated roots ([#24](https://github.com/TrogonStack/golangci-lint-plugins/issues/24)) ([cde1640](https://github.com/TrogonStack/golangci-lint-plugins/commit/cde1640c7850661dfcf756b3af562268d9bd8035))
+* **semconvkey:** Check span names behind the span-names setting ([#17](https://github.com/TrogonStack/golangci-lint-plugins/issues/17)) ([fb369cc](https://github.com/TrogonStack/golangci-lint-plugins/commit/fb369cc08b495256cebdf0126008f65b106f1156))
+
 ## [0.3.1](https://github.com/TrogonStack/golangci-lint-plugins/compare/v0.3.0...v0.3.1) (2026-11-01)
 
 
