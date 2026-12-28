@@ -8,49 +8,44 @@ describes what it checks. The directory name is the linter name.
 
 ## Usage
 
-Add the [ctxflow](ctxflow/) plugin to `.custom-gcl.yml`. For another plugin,
-replace `ctxflow` with its directory name in both configuration files.
+Add a linter's plugin to `.custom-gcl.yml`, replacing `<linter>` with its
+directory name:
 
 ```yaml
-version: v2.16.0
+version: v2.13.2
 plugins:
   - module: github.com/TrogonStack/golangci-lint-plugins
-    import: github.com/TrogonStack/golangci-lint-plugins/ctxflow/plugin
-    version: v0.3.1
+    import: github.com/TrogonStack/golangci-lint-plugins/<linter>/plugin
+    version: v0.1.0
 ```
 
-Build the custom binary with `golangci-lint custom`. Enable the plugin and
-the built-in `nolintlint` linter in your project's `.golangci.yml`.
+Build the custom binary with `golangci-lint custom`, then enable the linter in
+`.golangci.yml`:
 
 ```yaml
 version: "2"
 linters:
-  default: standard
   enable:
-    - ctxflow
+    - <linter>
+  settings:
+    custom:
+      <linter>:
+        type: module
+```
+
+## Recommendations
+
+Each application controls how golangci-lint handles `//nolint` directives.
+To require a linter name and a reason for each suppression and flag unused
+directives, merge these settings into the application's `.golangci.yml`.
+
+```yaml
+linters:
+  enable:
     - nolintlint
   settings:
     nolintlint:
       require-specific: true
       require-explanation: true
       allow-unused: false
-    custom:
-      ctxflow:
-        type: module
 ```
-
-## Suppressing a finding
-
-This repository uses [`nolintlint`](.golangci.yml) to check suppressions
-across all enabled linters. Enable it in your own project as shown above.
-Loading a plugin does not import this repository's lint settings.
-
-Name the linter and explain why the exception is necessary on the affected line.
-
-```go
-logger.Warn("connection lost") //nolint:ctxflow // The driver invokes this callback without a request context.
-```
-
-Use `//nolint:linter1,linter2 // reason` to name multiple linters.
-`nolintlint` rejects `//nolint`, `//nolint:all` and directives without an
-explanation. Remove a suppression when it no longer silences a finding.

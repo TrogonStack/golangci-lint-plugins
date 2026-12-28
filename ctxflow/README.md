@@ -63,5 +63,3 @@ nil values through assignments.
 | A callback with no context to inherit from its owner | `//nolint:ctxflow // <specific reason>`        |
 
 Generated files are skipped. The linter has no settings.
-Enable [`nolintlint`](../README.md#suppressing-a-finding) to require a
-reason for every suppression across all enabled linters.
