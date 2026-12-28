@@ -23,5 +23,17 @@ func detach(ctx context.Context) {
 }
 
 func init() {
+	_ = stdctx.TODO() // want `context.TODO`
 	_ = context.Background()
+	_ = stdctx.Background() // want `context.Background`
+}
+
+func init() {
+	_ = context.TODO      // want `context.TODO`
+	_ = stdctx.Background // want `context.Background`
+	func() {
+		_ = context.Background() // want `context.Background`
+	}()
+	_ = stdctx.Background()
+	_ = context.Background() // want `context.Background`
 }

@@ -32,3 +32,20 @@ linters:
       <linter>:
         type: module
 ```
+
+## Recommendations
+
+Each application controls how golangci-lint handles `//nolint` directives.
+To require a linter name and a reason for each suppression and flag unused
+directives, merge these settings into the application's `.golangci.yml`.
+
+```yaml
+linters:
+  enable:
+    - nolintlint
+  settings:
+    nolintlint:
+      require-specific: true
+      require-explanation: true
+      allow-unused: false
+```
